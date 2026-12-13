@@ -3,8 +3,7 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_dsp/juce_dsp.h>
 #include <vector>
-#include <memory>
-#include <rubberband/RubberBandStretcher.h>
+#include <cstdint>
 
 class ArabicTunerProcessor : public juce::AudioProcessor
 {
@@ -39,10 +38,9 @@ public:
     static const juce::StringArray& maqamNames();
 
 private:
-    // Pitch detection (autocorrelation) and shifting (Rubber Band)
     static constexpr int detectSize = 2048;
-    static constexpr int dryRingSize = 1 << 15;
-    static constexpr int fifoSize = 1 << 15;
+    static constexpr int ringSize = 1 << 14;
+    static constexpr int ringMask = ringSize - 1;
 
     double sr = 44100.0;
     std::vector<float> detectBuf;
@@ -53,15 +51,14 @@ private:
     float heldTargetHz = 0.0f;
     int unvoicedCount = 0;
 
-    std::unique_ptr<RubberBand::RubberBandStretcher> stretcher;
-    std::vector<float> inBuf;
-    std::vector<float> tmpOut;
-    std::vector<float> outFifo;
-    int fifoCount = 0;
-    std::vector<float> dryRing;
-    int dryPos = 0;
-    int latency = 0;
+    // PSOLA state
+    std::vector<float> inRing, outRing;
+    std::int64_t w = 0;          // number of input samples written so far
+    double nextEpoch = 0.0;      // next synthesis mark, in output time
+    int maxT = 551;              // longest period handled (samples)
+    int totalLatency = 1400;     // samples
 
     float detectPitch();
     float snapToMaqam (float hz) const;
+    void addGrain (std::int64_t epoch);
 };
