@@ -3,6 +3,8 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_dsp/juce_dsp.h>
 #include <vector>
+#include <memory>
+#include <rubberband/RubberBandStretcher.h>
 
 class ArabicTunerProcessor : public juce::AudioProcessor
 {
@@ -37,9 +39,10 @@ public:
     static const juce::StringArray& maqamNames();
 
 private:
-    // Pitch detection (autocorrelation) and shifting (two overlapping delay taps)
+    // Pitch detection (autocorrelation) and shifting (Rubber Band)
     static constexpr int detectSize = 2048;
-    static constexpr int ringSize = 1 << 15;
+    static constexpr int dryRingSize = 1 << 15;
+    static constexpr int fifoSize = 1 << 15;
 
     double sr = 44100.0;
     std::vector<float> detectBuf;
@@ -50,11 +53,15 @@ private:
     float heldTargetHz = 0.0f;
     int unvoicedCount = 0;
 
-    std::vector<float> ring;
-    int writePos = 0;
-    float phase = 0.0f;
+    std::unique_ptr<RubberBand::RubberBandStretcher> stretcher;
+    std::vector<float> inBuf;
+    std::vector<float> tmpOut;
+    std::vector<float> outFifo;
+    int fifoCount = 0;
+    std::vector<float> dryRing;
+    int dryPos = 0;
+    int latency = 0;
 
     float detectPitch();
     float snapToMaqam (float hz) const;
-    float readTap (float delaySamples) const;
 };
