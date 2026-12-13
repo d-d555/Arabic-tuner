@@ -46,6 +46,9 @@ private:
     int detectPos = 0;
     float currentRatio = 1.0f;
     float targetRatio = 1.0f;
+    float smoothedHz = 0.0f;
+    float heldTargetHz = 0.0f;
+    int unvoicedCount = 0;
 
     std::vector<float> ring;
     int writePos = 0;
