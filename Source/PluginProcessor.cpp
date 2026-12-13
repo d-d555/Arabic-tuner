@@ -1,9 +1,9 @@
 #include "PluginProcessor.h"
 #include <cmath>
+#include <algorithm>
 
 namespace
 {
-    // Steps above the root in quarter tones (24 = one octave, 1 step = 50 cents).
     struct Maqam { const char* name; std::vector<int> steps; };
 
     const std::vector<Maqam>& maqamList()
@@ -69,19 +69,36 @@ bool ArabicTunerProcessor::isBusesLayoutSupported (const BusesLayout& layouts) c
         && layouts.getMainOutputChannelSet() == juce::AudioChannelSet::mono();
 }
 
-void ArabicTunerProcessor::prepareToPlay (double sampleRate, int)
+void ArabicTunerProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     sr = sampleRate;
     detectBuf.assign ((size_t) detectSize, 0.0f);
-    ring.assign ((size_t) ringSize, 0.0f);
     detectPos = 0;
-    writePos = 0;
-    phase = 0.0f;
     currentRatio = 1.0f;
     targetRatio = 1.0f;
     smoothedHz = 0.0f;
     heldTargetHz = 0.0f;
     unvoicedCount = 0;
+
+    using RB = RubberBand::RubberBandStretcher;
+    const RB::Options options = RB::OptionProcessRealTime
+                              | RB::OptionPitchHighConsistency
+                              | RB::OptionFormantPreserved;
+
+    stretcher = std::make_unique<RB> ((size_t) sampleRate, 1, options);
+    stretcher->setMaxProcessSize ((size_t) samplesPerBlock);
+    stretcher->setPitchScale (1.0);
+    stretcher->setTimeRatio (1.0);
+
+    latency = juce::jlimit (0, dryRingSize - 1, (int) stretcher->getLatency());
+    setLatencySamples (latency);
+
+    inBuf.assign ((size_t) samplesPerBlock, 0.0f);
+    tmpOut.assign (4096, 0.0f);
+    outFifo.assign ((size_t) fifoSize, 0.0f);
+    fifoCount = 0;
+    dryRing.assign ((size_t) dryRingSize, 0.0f);
+    dryPos = 0;
 }
 
 // Autocorrelation pitch detector with normalisation and parabolic refinement.
@@ -115,12 +132,11 @@ float ArabicTunerProcessor::detectPitch()
         corr[(size_t) lag] = sum / std::sqrt (e0 * e1 + 1.0e-9);
     }
 
-    // Pick the first strong peak, so we do not jump to an octave below.
     double best = 0.0;
     for (int lag = minLag + 1; lag < maxLag; ++lag)
         if (corr[(size_t) lag] > best) best = corr[(size_t) lag];
 
-    if (best < 0.55) return 0.0f;   // not a clear voiced sound
+    if (best < 0.55) return 0.0f;
 
     int bestLag = 0;
     for (int lag = minLag + 1; lag < maxLag; ++lag)
@@ -134,7 +150,6 @@ float ArabicTunerProcessor::detectPitch()
     }
     if (bestLag == 0) return 0.0f;
 
-    // Parabolic interpolation for a more exact lag.
     double l = bestLag;
     const double a = corr[(size_t) bestLag - 1];
     const double b = corr[(size_t) bestLag];
@@ -172,39 +187,30 @@ float ArabicTunerProcessor::snapToMaqam (float hz) const
     return (float) (440.0 * std::pow (2.0, targetSemis / 12.0));
 }
 
-float ArabicTunerProcessor::readTap (float delaySamples) const
-{
-    float readPos = (float) writePos - delaySamples;
-    while (readPos < 0.0f) readPos += (float) ringSize;
-    int i0 = (int) readPos;
-    float frac = readPos - (float) i0;
-    int i1 = (i0 + 1) % ringSize;
-    return ring[(size_t) i0] * (1.0f - frac) + ring[(size_t) i1] * frac;
-}
-
 void ArabicTunerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
     juce::ScopedNoDenormals noDenormals;
     auto* data = buffer.getWritePointer (0);
     const int n = buffer.getNumSamples();
 
+    if (stretcher == nullptr) return;
+    if ((int) inBuf.size() < n) inBuf.resize ((size_t) n);
+
     const float speed = apvts.getRawParameterValue ("speed")->load();
     const float mix   = apvts.getRawParameterValue ("mix")->load();
 
-    // Per-sample glide of the pitch ratio. Higher speed = faster, but always gentle.
+    // Gentle glide per sample; converted to a per-block step below.
     const float glide = 0.00005f + speed * speed * 0.003f;
 
-    const float windowSamples = 4096.0f;   // longer grain window = smoother shifting
-
+    // 1. Pitch detection, sample by sample (same logic as before).
     for (int i = 0; i < n; ++i)
     {
         const float in = data[i];
+        inBuf[(size_t) i] = in;
 
-        // Sliding detection: analyse every 512 samples over the last 2048.
         detectBuf[(size_t) detectPos++] = in;
         if (detectPos >= detectSize)
         {
-            // Keep the newest 1536 samples and make room for 512 new ones.
             std::copy (detectBuf.begin() + 512, detectBuf.end(), detectBuf.begin());
             detectPos = detectSize - 512;
 
@@ -213,7 +219,6 @@ void ArabicTunerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce:
             {
                 unvoicedCount = 0;
 
-                // Smooth the detected pitch over time (ignore sudden octave jumps).
                 if (smoothedHz <= 0.0f)
                     smoothedHz = hz;
                 else
@@ -225,7 +230,6 @@ void ArabicTunerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce:
                         smoothedHz = hz;
                 }
 
-                // Hold the chosen note until the voice really moves to a new one.
                 const float candidate = snapToMaqam (smoothedHz);
                 if (heldTargetHz <= 0.0f)
                     heldTargetHz = candidate;
@@ -233,7 +237,6 @@ void ArabicTunerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce:
                 {
                     const float distToHeld = std::abs (12.0f * std::log2 (smoothedHz / heldTargetHz));
                     const float distToNew  = std::abs (12.0f * std::log2 (smoothedHz / candidate));
-                    // Switch only when clearly closer to the new note (hysteresis).
                     if (distToNew + 0.15f < distToHeld)
                         heldTargetHz = candidate;
                 }
@@ -242,7 +245,6 @@ void ArabicTunerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce:
             }
             else
             {
-                // Unvoiced: fade slowly back to no correction.
                 if (++unvoicedCount > 3)
                 {
                     targetRatio = 1.0f;
@@ -251,28 +253,45 @@ void ArabicTunerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce:
                 }
             }
         }
-
-        currentRatio += (targetRatio - currentRatio) * glide;
-
-        ring[(size_t) writePos] = in;
-
-        // Two overlapping taps with a smooth (raised cosine) crossfade.
-        phase += (1.0f - currentRatio) / windowSamples;
-        while (phase >= 1.0f) phase -= 1.0f;
-        while (phase < 0.0f) phase += 1.0f;
-        float phase2 = phase + 0.5f;
-        if (phase2 >= 1.0f) phase2 -= 1.0f;
-
-        const float twoPi = 6.2831853f;
-        float gain1 = 0.5f - 0.5f * std::cos (twoPi * phase);
-        float gain2 = 0.5f - 0.5f * std::cos (twoPi * phase2);
-
-        float shifted = readTap (phase * windowSamples + 1.0f) * gain1
-                      + readTap (phase2 * windowSamples + 1.0f) * gain2;
-
-        writePos = (writePos + 1) % ringSize;
-        data[i] = in * (1.0f - mix) + shifted * mix;
     }
+
+    // 2. Smooth the ratio once per block and give it to Rubber Band.
+    const float blockGlide = 1.0f - std::pow (1.0f - glide, (float) n);
+    currentRatio += (targetRatio - currentRatio) * blockGlide;
+    stretcher->setPitchScale ((double) currentRatio);
+
+    // 3. Feed the block and collect whatever output is ready.
+    const float* inPtr[1] = { inBuf.data() };
+    stretcher->process (inPtr, (size_t) n, false);
+
+    int avail;
+    while ((avail = stretcher->available()) > 0)
+    {
+        const int chunk = std::min (avail, (int) tmpOut.size());
+        float* outPtr[1] = { tmpOut.data() };
+        const int got = (int) stretcher->retrieve (outPtr, (size_t) chunk);
+        if (got <= 0) break;
+        const int room = fifoSize - fifoCount;
+        const int take = std::min (got, room);
+        std::copy (tmpOut.begin(), tmpOut.begin() + take, outFifo.begin() + fifoCount);
+        fifoCount += take;
+    }
+
+    // 4. Pop n samples from the FIFO (zeros if not ready yet) and mix with delayed dry.
+    for (int i = 0; i < n; ++i)
+    {
+        dryRing[(size_t) dryPos] = inBuf[(size_t) i];
+        const int readPos = (dryPos - latency + dryRingSize) % dryRingSize;
+        const float dry = dryRing[(size_t) readPos];
+        dryPos = (dryPos + 1) % dryRingSize;
+
+        const float wet = (i < fifoCount) ? outFifo[(size_t) i] : 0.0f;
+        data[i] = dry * (1.0f - mix) + wet * mix;
+    }
+
+    const int used = std::min (n, fifoCount);
+    std::move (outFifo.begin() + used, outFifo.begin() + fifoCount, outFifo.begin());
+    fifoCount -= used;
 }
 
 void ArabicTunerProcessor::getStateInformation (juce::MemoryBlock& destData)
