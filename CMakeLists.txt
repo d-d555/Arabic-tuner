@@ -9,6 +9,16 @@ FetchContent_Declare(
     GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(JUCE)
 
+FetchContent_Declare(
+    rubberband
+    GIT_REPOSITORY https://github.com/breakfastquay/rubberband.git
+    GIT_TAG v4.0.0
+    GIT_SHALLOW TRUE)
+FetchContent_GetProperties(rubberband)
+if(NOT rubberband_POPULATED)
+    FetchContent_Populate(rubberband)
+endif()
+
 juce_add_plugin(ArabicTuner
     COMPANY_NAME "ArabicTuner"
     PLUGIN_MANUFACTURER_CODE Arbt
@@ -20,14 +30,25 @@ juce_add_plugin(ArabicTuner
 
 target_sources(ArabicTuner PRIVATE
     Source/PluginProcessor.h
-    Source/PluginProcessor.cpp)
+    Source/PluginProcessor.cpp
+    ${rubberband_SOURCE_DIR}/single/RubberBandSingle.cpp)
+
+target_include_directories(ArabicTuner PRIVATE
+    ${rubberband_SOURCE_DIR}
+    ${rubberband_SOURCE_DIR}/rubberband)
 
 target_compile_features(ArabicTuner PRIVATE cxx_std_17)
 
-target_compile_definitions(ArabicTuner PUBLIC
-    JUCE_WEB_BROWSER=0
-    JUCE_USE_CURL=0
-    JUCE_VST3_CAN_REPLACE_VST2=0)
+target_compile_definitions(ArabicTuner
+    PUBLIC
+        JUCE_WEB_BROWSER=0
+        JUCE_USE_CURL=0
+        JUCE_VST3_CAN_REPLACE_VST2=0
+    PRIVATE
+        USE_BQRESAMPLER
+        NO_THREAD_CHECKS
+        NO_TIMING
+        NOMINMAX)
 
 target_link_libraries(ArabicTuner PRIVATE
     juce::juce_audio_utils
