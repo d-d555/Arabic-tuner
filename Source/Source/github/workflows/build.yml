@@ -1,1 +1,23 @@
+name: Build plugin
 
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release
+
+      - name: Upload the plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArabicTuner-VST3
+          path: build/ArabicTuner_artefacts/Release/VST3/
