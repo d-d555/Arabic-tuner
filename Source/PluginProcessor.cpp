@@ -3,8 +3,7 @@
 
 namespace
 {
-    // Each maqam is listed as steps above the root, in quarter tones (24 = one octave).
-    // A quarter tone is 50 cents, so 1 step = 50 cents.
+    // Steps above the root in quarter tones (24 = one octave, 1 step = 50 cents).
     struct Maqam { const char* name; std::vector<int> steps; };
 
     const std::vector<Maqam>& maqamList()
@@ -47,7 +46,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout ArabicTunerProcessor::create
 
     layout.add (std::make_unique<juce::AudioParameterFloat> (
         juce::ParameterID { "speed", 1 }, "Retune speed",
-        juce::NormalisableRange<float> (0.0f, 1.0f), 0.5f));
+        juce::NormalisableRange<float> (0.0f, 1.0f), 0.3f));
 
     layout.add (std::make_unique<juce::AudioParameterFloat> (
         juce::ParameterID { "mix", 1 }, "Mix",
@@ -80,32 +79,71 @@ void ArabicTunerProcessor::prepareToPlay (double sampleRate, int)
     phase = 0.0f;
     currentRatio = 1.0f;
     targetRatio = 1.0f;
+    smoothedHz = 0.0f;
+    heldTargetHz = 0.0f;
+    unvoicedCount = 0;
 }
 
-// Simple autocorrelation pitch detector. Returns 0 when no clear pitch is found.
+// Autocorrelation pitch detector with normalisation and parabolic refinement.
+// Returns 0 when no clear pitch is found.
 float ArabicTunerProcessor::detectPitch()
 {
-    const int minLag = (int) (sr / 800.0);   // highest pitch: 800 Hz
-    const int maxLag = (int) (sr / 70.0);    // lowest pitch: 70 Hz
+    const int minLag = (int) (sr / 800.0);
+    const int maxLag = (int) (sr / 70.0);
     if (maxLag >= detectSize / 2) return 0.0f;
 
     double energy = 0.0;
     for (int i = 0; i < detectSize; ++i)
         energy += (double) detectBuf[(size_t) i] * detectBuf[(size_t) i];
-    if (energy < 1.0e-3) return 0.0f;
+    if (energy < 1.0e-2) return 0.0f;
 
-    double best = 0.0;
-    int bestLag = 0;
+    std::vector<double> corr ((size_t) maxLag + 2, 0.0);
+    const int usable = detectSize - maxLag - 1;
+
+    double e0 = 0.0;
+    for (int i = 0; i < usable; ++i)
+        e0 += (double) detectBuf[(size_t) i] * detectBuf[(size_t) i];
+
     for (int lag = minLag; lag <= maxLag; ++lag)
     {
-        double sum = 0.0;
-        for (int i = 0; i < detectSize - lag; ++i)
+        double sum = 0.0, e1 = 0.0;
+        for (int i = 0; i < usable; ++i)
+        {
             sum += (double) detectBuf[(size_t) i] * detectBuf[(size_t) (i + lag)];
-        if (sum > best) { best = sum; bestLag = lag; }
+            e1  += (double) detectBuf[(size_t) (i + lag)] * detectBuf[(size_t) (i + lag)];
+        }
+        corr[(size_t) lag] = sum / std::sqrt (e0 * e1 + 1.0e-9);
     }
 
-    if (bestLag == 0 || best < 0.3 * energy) return 0.0f;   // not a clear voiced sound
-    return (float) (sr / (double) bestLag);
+    // Pick the first strong peak, so we do not jump to an octave below.
+    double best = 0.0;
+    for (int lag = minLag + 1; lag < maxLag; ++lag)
+        if (corr[(size_t) lag] > best) best = corr[(size_t) lag];
+
+    if (best < 0.55) return 0.0f;   // not a clear voiced sound
+
+    int bestLag = 0;
+    for (int lag = minLag + 1; lag < maxLag; ++lag)
+    {
+        const double c = corr[(size_t) lag];
+        if (c > 0.9 * best && c >= corr[(size_t) lag - 1] && c >= corr[(size_t) lag + 1])
+        {
+            bestLag = lag;
+            break;
+        }
+    }
+    if (bestLag == 0) return 0.0f;
+
+    // Parabolic interpolation for a more exact lag.
+    double l = bestLag;
+    const double a = corr[(size_t) bestLag - 1];
+    const double b = corr[(size_t) bestLag];
+    const double c = corr[(size_t) bestLag + 1];
+    const double denom = (a - 2.0 * b + c);
+    if (std::abs (denom) > 1.0e-9)
+        l += 0.5 * (a - c) / denom;
+
+    return (float) (sr / l);
 }
 
 // Finds the nearest note of the chosen maqam, in any octave.
@@ -115,10 +153,9 @@ float ArabicTunerProcessor::snapToMaqam (float hz) const
     const int root = (int) apvts.getRawParameterValue ("root")->load();
     const auto& steps = maqamList()[(size_t) maqamIndex].steps;
 
-    // Position in quarter tones relative to the root, with A4 = 440 Hz as reference.
     const double semisFromA4 = 12.0 * std::log2 ((double) hz / 440.0);
-    const double rootSemisFromA4 = (double) root - 9.0;          // C = -9, A = 0
-    double quarterPos = (semisFromA4 - rootSemisFromA4) * 2.0;   // quarter tones above the root note
+    const double rootSemisFromA4 = (double) root - 9.0;
+    double quarterPos = (semisFromA4 - rootSemisFromA4) * 2.0;
 
     double bestPos = quarterPos;
     double bestDist = 1.0e9;
@@ -153,40 +190,82 @@ void ArabicTunerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce:
 
     const float speed = apvts.getRawParameterValue ("speed")->load();
     const float mix   = apvts.getRawParameterValue ("mix")->load();
-    const float smooth = 0.0005f + (1.0f - speed) * 0.0005f;   // higher speed = faster glide
-    const float glide = 1.0f - std::pow (1.0f - smooth * 8.0f * (0.2f + speed * 4.0f), 1.0f);
 
-    const float windowSamples = 2048.0f;   // length of the grain window
+    // Per-sample glide of the pitch ratio. Higher speed = faster, but always gentle.
+    const float glide = 0.00005f + speed * speed * 0.003f;
+
+    const float windowSamples = 4096.0f;   // longer grain window = smoother shifting
 
     for (int i = 0; i < n; ++i)
     {
         const float in = data[i];
 
-        // Fill the detection buffer; when full, detect the pitch and choose a target ratio.
+        // Sliding detection: analyse every 512 samples over the last 2048.
         detectBuf[(size_t) detectPos++] = in;
         if (detectPos >= detectSize)
         {
+            // Keep the newest 1536 samples and make room for 512 new ones.
+            std::copy (detectBuf.begin() + 512, detectBuf.end(), detectBuf.begin());
+            detectPos = detectSize - 512;
+
             float hz = detectPitch();
             if (hz > 0.0f)
-                targetRatio = juce::jlimit (0.5f, 2.0f, snapToMaqam (hz) / hz);
+            {
+                unvoicedCount = 0;
+
+                // Smooth the detected pitch over time (ignore sudden octave jumps).
+                if (smoothedHz <= 0.0f)
+                    smoothedHz = hz;
+                else
+                {
+                    const float semiJump = std::abs (12.0f * std::log2 (hz / smoothedHz));
+                    if (semiJump < 3.0f)
+                        smoothedHz += (hz - smoothedHz) * 0.35f;
+                    else
+                        smoothedHz = hz;
+                }
+
+                // Hold the chosen note until the voice really moves to a new one.
+                const float candidate = snapToMaqam (smoothedHz);
+                if (heldTargetHz <= 0.0f)
+                    heldTargetHz = candidate;
+                else if (std::abs (candidate - heldTargetHz) > 1.0f)
+                {
+                    const float distToHeld = std::abs (12.0f * std::log2 (smoothedHz / heldTargetHz));
+                    const float distToNew  = std::abs (12.0f * std::log2 (smoothedHz / candidate));
+                    // Switch only when clearly closer to the new note (hysteresis).
+                    if (distToNew + 0.15f < distToHeld)
+                        heldTargetHz = candidate;
+                }
+
+                targetRatio = juce::jlimit (0.7f, 1.4f, heldTargetHz / smoothedHz);
+            }
             else
-                targetRatio = 1.0f;
-            detectPos = 0;
+            {
+                // Unvoiced: fade slowly back to no correction.
+                if (++unvoicedCount > 3)
+                {
+                    targetRatio = 1.0f;
+                    smoothedHz = 0.0f;
+                    heldTargetHz = 0.0f;
+                }
+            }
         }
 
         currentRatio += (targetRatio - currentRatio) * glide;
 
         ring[(size_t) writePos] = in;
 
-        // Two overlapping taps with a triangular crossfade (simple pitch shifter).
+        // Two overlapping taps with a smooth (raised cosine) crossfade.
         phase += (1.0f - currentRatio) / windowSamples;
         while (phase >= 1.0f) phase -= 1.0f;
         while (phase < 0.0f) phase += 1.0f;
         float phase2 = phase + 0.5f;
         if (phase2 >= 1.0f) phase2 -= 1.0f;
 
-        float gain1 = 1.0f - std::abs (2.0f * phase - 1.0f);
-        float gain2 = 1.0f - std::abs (2.0f * phase2 - 1.0f);
+        const float twoPi = 6.2831853f;
+        float gain1 = 0.5f - 0.5f * std::cos (twoPi * phase);
+        float gain2 = 0.5f - 0.5f * std::cos (twoPi * phase2);
 
         float shifted = readTap (phase * windowSamples + 1.0f) * gain1
                       + readTap (phase2 * windowSamples + 1.0f) * gain2;
@@ -209,7 +288,6 @@ void ArabicTunerProcessor::setStateInformation (const void* data, int sizeInByte
             apvts.replaceState (juce::ValueTree::fromXml (*xml));
 }
 
-// ---- Simple editor: the host's generic controls are used for the parameters ----
 juce::AudioProcessorEditor* ArabicTunerProcessor::createEditor()
 {
     return new juce::GenericAudioProcessorEditor (*this);
